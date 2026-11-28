@@ -7,10 +7,7 @@
     <key>signingStyle</key>
     <string>manual</string>
     <key>provisioningProfiles</key>
-    <dict>
-        <key>{app_bundle_id}</key>
-        <string>{provisioning_profile_uuid}</string>
-    </dict>
+    <dict/>
     <key>compileBitcode</key>
     <false/>
 </dict>
