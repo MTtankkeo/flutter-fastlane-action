@@ -1,3 +1,5 @@
+require 'xcodeproj'
+
 # This file contains the fastlane.tools configuration
 # You can find the documentation at https://docs.fastlane.tools
 
@@ -19,7 +21,6 @@ platform :ios do
     release_note = options[:release_note]
     release_note_language = options[:release_note_language]
     skip_wait_processing = options[:skip_wait_processing]
-    bundle_identifier = options[:bundle_identifier]
     build_extra = options[:build_extra]
     build_dest_path = options[:build_dest_path]
     ios_dir = File.expand_path("../", __dir__)
@@ -51,38 +52,97 @@ platform :ios do
         in_house: false
       )
 
-      # Fetch distribution certificates and provisioning profiles
+      # Find app and extension targets that need provisioning profiles.
+      project_path = "#{ios_dir}/Runner.xcodeproj"
+      project = Xcodeproj::Project.open(project_path)
+      signing_types = [
+        "com.apple.product-type.application",
+        "com.apple.product-type.app-extension"
+      ]
+
+      signing_targets = project.targets.select do |target|
+        signing_types.include?(target.product_type)
+      end
+
+      # Collect each target Release configurations and resolved bundle identifiers.
+      # Use them to fetch provisioning profiles and apply signing settings
+      # per target and configuration.
+      signing_settings = signing_targets.flat_map do |target|
+        target.build_configurations.filter_map do |config|
+          next unless config.name.start_with?("Release")
+
+          identifier = config.resolve_build_setting(
+            "PRODUCT_BUNDLE_IDENTIFIER",
+            target,
+          ).to_s
+
+          # Ensure the bundle identifier is not empty and all build variables are resolved.
+          # Stop with the target and configuration names if it cannot be resolved.
+          if identifier.empty? || identifier.match?(/\$[({]/)
+            UI.user_error!("Bundle identifier could not be resolved for #{target.name} (#{config.name}).")
+          end
+
+          # e.g. ["Runner", "Release", "com.example.app"]
+          [
+            target.name,
+            config.name,
+            identifier,
+          ]
+        end
+      end
+
+      if signing_settings.empty?
+        UI.user_error!("No app or extension Release configurations found.")
+      end
+
+      # Fetch the profiles for all app and extension bundle identifiers together.
       match(
         type: "appstore",
         api_key: api_key,
+        app_identifier: signing_settings.map { |_, _, identifier| identifier }.uniq,
       )
 
-      # Provisioning profile UUID
-      profile_uuid = ENV["sigh_#{bundle_identifier}_appstore"]
+      profiles = lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING]
 
-      # Disable automatic code signing in Xcode project
-      update_code_signing_settings(
-        use_automatic_signing: false,                         # Whether to use automatic signing
-        path: "#{ios_dir}/Runner.xcodeproj",                  # Xcode project path
-        team_id: options[:appstore_team_id],                  # Team ID
-        profile_uuid: profile_uuid,                           # Provisioning profile UUID
-        code_sign_identity: "Apple Distribution"              # Certificate type
+      # Apply each profile only to its own target and build configuration.
+      signing_settings.each do |target_name, configuration, identifier|
+        profile_name = profiles[identifier]
+        UI.user_error!("No App Store provisioning profile found for #{identifier}.") unless profile_name
+
+        update_code_signing_settings(
+          use_automatic_signing: false,
+          path: project_path,
+          targets: [target_name],
+          build_configurations: [configuration],
+          team_id: options[:appstore_team_id],
+          profile_name: profile_name,
+          code_sign_identity: "Apple Distribution"
+        )
+      end
+
+      # Use the same profile mapping when exporting the IPA.
+      export_options_path = File.expand_path("ExportOptions.plist", __dir__)
+      export_options = Xcodeproj::Plist.read_from_path(export_options_path)
+
+      # Build the provisioningProfiles dictionary in the following format:
+      # { "com.example.app" => "match AppStore com.example.app", ... }
+      export_options["provisioningProfiles"] = signing_settings.to_h do |_, _, identifier|
+        [
+          identifier,
+          profiles.fetch(identifier),
+        ]
+      end
+
+      Xcodeproj::Plist.write_to_path(
+        export_options,
+        export_options_path,
       )
-
-      # Prepare ExportOptions.plist by replacing placeholders with actual values
-      template_option_path = File.expand_path("ExportOptions.plist", __dir__)
-      modified_option_path = File.expand_path("ModifiedExportOptions.plist", __dir__)
-
-      plist_content = File.read(template_option_path)
-      plist_content.gsub!("{app_bundle_id}", bundle_identifier)
-      plist_content.gsub!("{provisioning_profile_uuid}", profile_uuid)
-      File.write(modified_option_path, plist_content)
 
       command = [
         "flutter build ipa --release",
         "--build-name=#{version_name}",
         "--build-number=#{build_number}",
-        "--export-options-plist #{modified_option_path}",
+        "--export-options-plist #{export_options_path}",
         build_extra
       ].compact.join(" ").strip
 
